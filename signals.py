@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Escáner multi-activo (M5) -> ntfy.sh.  Uso: python signals.py [run|test|demo|once]"""
 import os
@@ -26,25 +25,18 @@ NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 MADRID = ZoneInfo("Europe/Madrid")
 UTC = timezone.utc
 
-# Ventanas de escaneo (horas UTC). 0=lunes ... 6=domingo
-WD, WE = (0, 1, 2, 3, 4), (5, 6)
-FX_WIN = [(WD, (7, 0), (11, 0)), (WD, (12, 30), (16, 30))]
-CRYPTO_WIN = FX_WIN + [(WE, (8, 0), (13, 0)), (WE, (14, 0), (19, 0))]
-STOCK_WIN = [(WD, (14, 30), (16, 30))]
+# Ventana de escaneo (horas UTC), lunes a viernes. Dos tramos seguidos de 5,5 h
+# (el límite gratis de GitHub es 6 h por ejecución). En España (invierno): 08:00-19:00
+WD = (0, 1, 2, 3, 4)
+FX_WIN = [(WD, (7, 0), (12, 30)), (WD, (12, 30), (18, 0))]
 
 # td = nombre en Twelve Data, mt5 = nombre que buscarás en MT5 (puede variar según bróker)
 WATCH = [
     dict(td="XAU/USD", mt5="XAUUSD", name="ORO", dec=2, cur=("USD",), win=FX_WIN),
-    dict(td="EUR/USD", mt5="EURUSD", name="EURO/DÓLAR", dec=5, cur=("EUR", "USD"), win=FX_WIN),
     dict(td="GBP/USD", mt5="GBPUSD", name="LIBRA/DÓLAR", dec=5, cur=("GBP", "USD"), win=FX_WIN),
     dict(td="USD/JPY", mt5="USDJPY", name="DÓLAR/YEN", dec=3, cur=("USD", "JPY"), win=FX_WIN),
-    dict(td="BTC/USD", mt5="BTCUSD", name="BITCOIN", dec=2, cur=("USD",), win=CRYPTO_WIN),
-    dict(td="ETH/USD", mt5="ETHUSD", name="ETHEREUM", dec=2, cur=("USD",), win=CRYPTO_WIN),
-    dict(td="AAPL", mt5="AAPL", name="APPLE", dec=2, cur=("USD",), win=STOCK_WIN),
-    dict(td="TSLA", mt5="TSLA", name="TESLA", dec=2, cur=("USD",), win=STOCK_WIN),
-    dict(td="NVDA", mt5="NVDA", name="NVIDIA", dec=2, cur=("USD",), win=STOCK_WIN),
 ]
-CALL_GAP = 7.6  # segundos entre llamadas (límite gratis: 8 por minuto)
+CALL_GAP = 2  # segundos entre llamadas (3 activos = 3 llamadas, bajo el límite de 8 por minuto)
 
 
 def log(*a):
@@ -289,7 +281,7 @@ def is_active(sym, now):
 
 
 def current_window(now):
-    ws = [(at(now, s), at(now, e)) for d, s, e in CRYPTO_WIN
+    ws = [(at(now, s), at(now, e)) for d, s, e in FX_WIN
           if now.weekday() in d and now < at(now, e)]
     return min(ws) if ws else None
 
@@ -301,14 +293,21 @@ def run():
         log("no quedan ventanas de escaneo hoy")
         return
     start, end = w
+    if start - now > timedelta(minutes=25):
+        log("la próxima ventana empieza en más de 25 min; salgo")
+        return
     events = load_news()
     if events is None:
         notify("⚠️ Sin filtro de noticias", "No pude cargar el calendario. Evita operar cerca de datos importantes.")
     while datetime.now(UTC) < start:
         time.sleep(20)
     log("ventana activa hasta", end.strftime("%H:%M"), "UTC")
+    names = ", ".join(x["mt5"] for x in WATCH if any(now.weekday() in d for d, _, _ in x["win"]))
+    notify("🟢 Escáner activo",
+           f"Vigilando hasta las {end.astimezone(MADRID):%H:%M} (hora España).\nActivos: {names}.\n"
+           "Si no hay oportunidades, no llegará ninguna alerta: es normal.", priority=2)
 
-    last, sent, errors = {}, 0, 0
+    last, sent, errors, scans, near = {}, 0, 0, 0, ("", 0)
     while True:
         now = datetime.now(UTC)
         nxt = now.replace(second=0, microsecond=0) + timedelta(minutes=5 - now.minute % 5)
@@ -334,6 +333,9 @@ def run():
                     continue
                 sig, why = evaluate(m5, resample(m5, "15min", 15), resample(m5, "1h", 60), now)
                 log(sym["td"], why)
+                scans += 1
+                if why.startswith("puntuación") and int(why.split()[1]) > near[1]:
+                    near = (sym["mt5"], int(why.split()[1]))
                 if sig:
                     send_signal(sym, sig, now)
                     sent += 1
@@ -347,11 +349,14 @@ def run():
             finally:
                 time.sleep(CALL_GAP)
     log("ventana terminada. Señales enviadas:", sent)
+    extra = f"\nMás cerca estuvo {near[0]} con {near[1]} puntos (mínimo {MIN_SCORE})." if near[1] else ""
+    notify("🔵 Ventana terminada",
+           f"Señales enviadas: {sent}. Revisiones hechas: {scans}.{extra}", priority=2)
 
 
 def demo():
     """Envía alertas de EJEMPLO con precios reales, para ensayar el proceso ya."""
-    for td in ("BTC/USD", "XAU/USD"):
+    for td in ("XAU/USD", "GBP/USD"):
         sym = next(x for x in WATCH if x["td"] == td)
         m5 = fetch_m5(td)
         a = atr(m5).iloc[-1]
