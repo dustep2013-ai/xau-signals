@@ -23,6 +23,10 @@ TIME_STOP_CANDLES = 4    # salida por tiempo
 TD_KEY = os.environ.get("TWELVEDATA_KEY", "")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 CALC_URL = os.environ.get("CALC_URL", "")
+CAPITAL = float(os.environ.get("CAPITAL") or 0)        # saldo de tu cuenta
+RISK_PCT = float(os.environ.get("RISK_PCT") or 1)      # % de riesgo por operación
+FX = float(os.environ.get("FX_USD") or 1)              # USD por 1 de tu divisa (EUR ~ 1.05)
+OZ_PER_LOT = float(os.environ.get("OZ_PER_LOT") or 100)
 NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 MADRID = ZoneInfo("Europe/Madrid")
 UTC = timezone.utc
@@ -227,8 +231,20 @@ def send_signal(s, candle_close):
     cancel = s["entry"] + s["side"] * 0.3 * s["atr"]
     conf = "Alta" if s["score"] >= 85 else "Media-alta"
     title = f"{'🟢 COMPRA' if buy else '🔴 VENTA'} XAU/USD · {s['score']}/100"
+    lot_line = ""
+    if CAPITAL > 0:
+        risk_usd = CAPITAL * FX * RISK_PCT / 100
+        lot = int(risk_usd / (d * OZ_PER_LOT) * 100) / 100
+        if lot < 0.01:
+            lot = 0.01
+            real = 0.01 * d * OZ_PER_LOT / FX
+            lot_line = f"LOTE: 0.01 (⚠️ arriesga {real:.2f} = {real / CAPITAL * 100:.1f}% de tu capital)\n"
+        else:
+            lot_line = f"LOTE: {lot:.2f} (riesgo {RISK_PCT:g}%)\n"
+    dist_line = f"Desde TU precio: SL a {d:.2f} · TP1 a {1.5 * d:.2f} · TP2 a {2 * d:.2f}\n"
     msg = (
         f"{'COMPRA (BUY)' if buy else 'VENTA (SELL)'} XAU/USD · M5\n"
+        f"{lot_line}"
         f"Entrada: {s['entry']:.2f}\n"
         f"SL: {s['sl']:.2f} ({d:.2f} USD)\n"
         f"TP1: {s['tp1']:.2f} (+{1.5 * d:.2f}) 1.5R\n"
@@ -237,7 +253,7 @@ def send_signal(s, candle_close):
         f"Anular si el precio {'supera' if buy else 'baja de'} {cancel:.2f}\n"
         f"Salida por tiempo: {tstop:%H:%M}\n"
         f"Confianza: {s['score']}/100 ({conf}) · {s['setup']}\n"
-        f"Ajusta SL/TP a la distancia desde TU precio de entrada."
+        f"{dist_line}"
     )
     notify(title, msg, priority=4, tags=["green_circle" if buy else "red_circle"])
 
