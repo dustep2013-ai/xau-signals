@@ -1,20 +1,24 @@
 name: scalper
 on:
   schedule:
-    - cron: "40 6 * * 1-5"
-    - cron: "10 12 * * 1-5"
+    - cron: "40 6 * * 1-5"   # lun-vie: antes de Londres
+    - cron: "10 12 * * 1-5"  # lun-vie: antes de Nueva York
+    - cron: "40 7 * * 0,6"   # fin de semana: cripto mañana
+    - cron: "40 13 * * 0,6"  # fin de semana: cripto tarde
   workflow_dispatch:
     inputs:
       mode:
-        description: "run, test o once"
-        default: "test"
+        description: "Modo"
+        type: choice
+        options: [demo, test, once, run]
+        default: demo
 concurrency:
   group: scalper
   cancel-in-progress: false
 jobs:
   signals:
     runs-on: ubuntu-latest
-    timeout-minutes: 285
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,4 +30,3 @@ jobs:
         env:
           TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          CALC_URL: ${{ secrets.CALC_URL }}
