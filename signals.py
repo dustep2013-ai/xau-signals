@@ -1,5 +1,6 @@
+
 #!/usr/bin/env python3
-"""Motor de señales XAU/USD (M5) -> ntfy.sh.  Uso: python signals.py [run|test|once]"""
+"""Escáner multi-activo (M5) -> ntfy.sh.  Uso: python signals.py [run|test|demo|once]"""
 import os
 import sys
 import time
@@ -11,76 +12,101 @@ import pandas as pd
 import requests
 
 # ============================ CONFIG ============================
-SYMBOL = "XAU/USD"
-SESSIONS = [((7, 0), (11, 0)), ((12, 30), (16, 30))]  # horas UTC
-OVERLAP = ((13, 0), (16, 0))                          # solape Londres/NY
-MIN_SCORE = 70
-MAX_SIGNALS_PER_SESSION = 3
-COOLDOWN_MIN = 15
+MIN_SCORE = 60            # modo práctica. Sube a 70 cuando pases a dinero real
+MAX_SIGNALS_PER_JOB = 6
+COOLDOWN_MIN = 15         # espera entre señales del mismo activo
 NEWS_WINDOW_MIN = 30
-VALID_CANDLES = 2        # velas M5 de validez de la señal
-TIME_STOP_CANDLES = 4    # salida por tiempo
+VALID_MIN = 5             # minutos que dura válida la señal
+TIME_STOP_MIN = 20        # cerrar a mano pasado este tiempo
+PRACTICE_LOT = "0.01"     # volumen mínimo, para practicar
+OVERLAP = ((13, 0), (16, 0))
 TD_KEY = os.environ.get("TWELVEDATA_KEY", "")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
-CALC_URL = os.environ.get("CALC_URL", "")
-CAPITAL = float(os.environ.get("CAPITAL") or 0)        # saldo de tu cuenta
-RISK_PCT = float(os.environ.get("RISK_PCT") or 1)      # % de riesgo por operación
-FX = float(os.environ.get("FX_USD") or 1)              # USD por 1 de tu divisa (EUR ~ 1.05)
-OZ_PER_LOT = float(os.environ.get("OZ_PER_LOT") or 100)
 NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 MADRID = ZoneInfo("Europe/Madrid")
 UTC = timezone.utc
+
+# Ventanas de escaneo (horas UTC). 0=lunes ... 6=domingo
+WD, WE = (0, 1, 2, 3, 4), (5, 6)
+FX_WIN = [(WD, (7, 0), (11, 0)), (WD, (12, 30), (16, 30))]
+CRYPTO_WIN = FX_WIN + [(WE, (8, 0), (13, 0)), (WE, (14, 0), (19, 0))]
+STOCK_WIN = [(WD, (14, 30), (16, 30))]
+
+# td = nombre en Twelve Data, mt5 = nombre que buscarás en MT5 (puede variar según bróker)
+WATCH = [
+    dict(td="XAU/USD", mt5="XAUUSD", name="ORO", dec=2, cur=("USD",), win=FX_WIN),
+    dict(td="EUR/USD", mt5="EURUSD", name="EURO/DÓLAR", dec=5, cur=("EUR", "USD"), win=FX_WIN),
+    dict(td="GBP/USD", mt5="GBPUSD", name="LIBRA/DÓLAR", dec=5, cur=("GBP", "USD"), win=FX_WIN),
+    dict(td="USD/JPY", mt5="USDJPY", name="DÓLAR/YEN", dec=3, cur=("USD", "JPY"), win=FX_WIN),
+    dict(td="BTC/USD", mt5="BTCUSD", name="BITCOIN", dec=2, cur=("USD",), win=CRYPTO_WIN),
+    dict(td="ETH/USD", mt5="ETHUSD", name="ETHEREUM", dec=2, cur=("USD",), win=CRYPTO_WIN),
+    dict(td="AAPL", mt5="AAPL", name="APPLE", dec=2, cur=("USD",), win=STOCK_WIN),
+    dict(td="TSLA", mt5="TSLA", name="TESLA", dec=2, cur=("USD",), win=STOCK_WIN),
+    dict(td="NVDA", mt5="NVDA", name="NVIDIA", dec=2, cur=("USD",), win=STOCK_WIN),
+]
+CALL_GAP = 7.6  # segundos entre llamadas (límite gratis: 8 por minuto)
 
 
 def log(*a):
     print(datetime.now(UTC).strftime("%H:%M:%S"), *a, flush=True)
 
 
+def hm(t):
+    return t[0] * 60 + t[1]
+
+
+def at(now, t):
+    return now.replace(hour=t[0], minute=t[1], second=0, microsecond=0)
+
+
 # ============================ DATOS ============================
-def fetch(interval, size, minutes):
-    r = requests.get(
-        "https://api.twelvedata.com/time_series",
-        params=dict(symbol=SYMBOL, interval=interval, outputsize=size,
-                    timezone="UTC", order="ASC", apikey=TD_KEY),
-        timeout=20,
-    )
-    j = r.json()
+def fetch_m5(sym):
+    j = {}
+    for attempt in (1, 2):
+        r = requests.get(
+            "https://api.twelvedata.com/time_series",
+            params=dict(symbol=sym, interval="5min", outputsize=3000,
+                        timezone="UTC", order="ASC", apikey=TD_KEY),
+            timeout=40,
+        )
+        j = r.json()
+        if "values" in j:
+            break
+        msg = str(j.get("message", j))
+        if attempt == 1 and ("credits" in msg.lower() or j.get("code") == 429):
+            log("límite por minuto alcanzado, espero 62 s")
+            time.sleep(62)
+            continue
+        break
     if "values" not in j:
-        raise RuntimeError(j.get("message", str(j)))
+        raise RuntimeError(f"{sym}: {j.get('message', j)}")
     df = pd.DataFrame(j["values"])
     df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
     df = df.set_index("datetime")[["open", "high", "low", "close"]].astype(float).sort_index()
-    if df.index[-1] + timedelta(minutes=minutes) > datetime.now(UTC):
+    if df.index[-1] + timedelta(minutes=5) > datetime.now(UTC):
         df = df.iloc[:-1]  # descarta la vela en formación
     return df
 
 
-_cache = {}
-
-
-def get(interval, size, minutes, ttl_min):
-    c = _cache.get(interval)
-    if c and time.time() - c[0] < ttl_min * 60:
-        return c[1]
-    df = fetch(interval, size, minutes)
-    _cache[interval] = (time.time(), df)
-    time.sleep(1)
-    return df
+def resample(m5, rule, minutes):
+    o = m5.resample(rule).agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+    end = m5.index[-1] + timedelta(minutes=5)
+    return o[o.index + timedelta(minutes=minutes) <= end]
 
 
 def load_news():
     try:
         ev = requests.get(NEWS_URL, timeout=15).json()
-        return [(datetime.fromisoformat(e["date"]).astimezone(UTC), e.get("title", ""))
-                for e in ev if e.get("country") == "USD" and e.get("impact") == "High"]
+        return [(datetime.fromisoformat(e["date"]).astimezone(UTC), e.get("country"), e.get("title", ""))
+                for e in ev if e.get("impact") == "High" and e.get("country") in ("USD", "EUR", "GBP", "JPY")]
     except Exception as ex:
         log("calendario de noticias no disponible:", ex)
         return None
 
 
-def news_block(events, now):
-    for t, title in events or []:
-        if abs((now - t).total_seconds()) <= NEWS_WINDOW_MIN * 60:
+def news_block(events, now, curs):
+    for t, cur, title in events or []:
+        if cur in curs and abs((now - t).total_seconds()) <= NEWS_WINDOW_MIN * 60:
             return title
     return None
 
@@ -112,7 +138,7 @@ def build(side, entry, m5, a):
         sl = m5.high.iloc[-5:].max() + 0.2 * a
         dist = sl - entry
     if dist > 1.8 * a:
-        return None  # stop demasiado ancho
+        return None
     if dist < 1.0 * a:
         dist = 1.0 * a
         sl = entry - side * dist
@@ -120,12 +146,14 @@ def build(side, entry, m5, a):
 
 
 def evaluate(m5, m15, h1, now):
+    if len(m5) < 250 or len(m15) < 60 or len(h1) < 30:
+        return None, "pocos datos"
     c = m5.close
     a = atr(m5)
     an = a.iloc[-1]
     pct = (a.iloc[-200:] <= an).mean()
     if not 0.30 <= pct <= 0.90:
-        return None, f"ATR percentil {pct:.2f} fuera de rango"
+        return None, f"volatilidad fuera de rango (percentil {pct:.2f})"
 
     e9, e21, e50 = ema(c, 9), ema(c, 21), ema(c, 50)
     r = rsi(c)
@@ -149,7 +177,6 @@ def evaluate(m5, m15, h1, now):
     else:
         m15b = 0
 
-    # niveles de liquidez: rango asiático de hoy y máx/mín del día anterior
     dates = m5.index.date
     today = now.date()
     asian = m5[(dates == today) & (m5.index.hour < 7)]
@@ -160,14 +187,14 @@ def evaluate(m5, m15, h1, now):
 
     in_overlap = hm(OVERLAP[0]) <= now.hour * 60 + now.minute < hm(OVERLAP[1])
     sess_pts = 10 if in_overlap else 5
-    best, why = None, "sin setup"
+    best = None
 
     for side in (1, -1):
         if h1b == -side:
             continue
         htf = (15 if h1b == side else 5) + (10 if m15b == side else 5)
 
-        # ---- Setup A: pullback a favor de tendencia ----
+        # Setup A: pullback a favor de tendencia
         if m15b == side:
             if side == 1:
                 struct = e9.iloc[-1] > e21.iloc[-1] > e50.iloc[-1]
@@ -189,7 +216,7 @@ def evaluate(m5, m15, h1, now):
                     if best is None or score > best["score"]:
                         best = dict(score=score, side=side, setup="Pullback", entry=entry, atr=an, **lv)
 
-        # ---- Setup B: barrido de liquidez ----
+        # Setup B: barrido de liquidez
         levels = lows if side == 1 else highs
         if side == 1:
             swept = any(m5.low.iloc[-2:].min() < L - 0.1 * an and l.close > L for L in levels)
@@ -207,119 +234,133 @@ def evaluate(m5, m15, h1, now):
                     best = dict(score=score, side=side, setup="Barrido de liquidez", entry=entry, atr=an, **lv)
 
     if best and best["score"] >= MIN_SCORE:
-        return best, f"señal {best['setup']} score {best['score']}"
+        return best, f"SEÑAL {best['setup']} puntuación {best['score']}"
     if best:
-        return None, f"score {best['score']} < {MIN_SCORE}"
-    return None, why
+        return None, f"puntuación {best['score']} < {MIN_SCORE}"
+    return None, "sin setup"
 
 
 # ============================ ALERTAS ============================
-def notify(title, msg, priority=3, tags=None, click=True):
+def notify(title, msg, priority=3, tags=None):
     body = {"topic": NTFY_TOPIC, "title": title, "message": msg,
             "priority": priority, "tags": tags or []}
-    if CALC_URL and click:
-        body["click"] = CALC_URL
-        body["actions"] = [{"action": "view", "label": "Calcular lote", "url": CALC_URL}]
     requests.post("https://ntfy.sh", json=body, timeout=15).raise_for_status()
 
 
-def send_signal(s, candle_close):
+def send_signal(sym, s, now, example=False):
     buy = s["side"] == 1
-    d = s["dist"]
-    valid = (candle_close + timedelta(minutes=5 * VALID_CANDLES)).astimezone(MADRID)
-    tstop = (candle_close + timedelta(minutes=5 * TIME_STOP_CANDLES)).astimezone(MADRID)
+    d, dec = s["dist"], sym["dec"]
+
+    def f(x):
+        return f"{x:.{dec}f}"
+
+    valid = (now + timedelta(minutes=VALID_MIN)).astimezone(MADRID)
+    tstop = (now + timedelta(minutes=TIME_STOP_MIN)).astimezone(MADRID)
     cancel = s["entry"] + s["side"] * 0.3 * s["atr"]
-    conf = "Alta" if s["score"] >= 85 else "Media-alta"
-    title = f"{'🟢 COMPRA' if buy else '🔴 VENTA'} XAU/USD · {s['score']}/100"
-    lot_line = ""
-    if CAPITAL > 0:
-        risk_usd = CAPITAL * FX * RISK_PCT / 100
-        lot = int(risk_usd / (d * OZ_PER_LOT) * 100) / 100
-        if lot < 0.01:
-            lot = 0.01
-            real = 0.01 * d * OZ_PER_LOT / FX
-            lot_line = f"LOTE: 0.01 (⚠️ arriesga {real:.2f} = {real / CAPITAL * 100:.1f}% de tu capital)\n"
-        else:
-            lot_line = f"LOTE: {lot:.2f} (riesgo {RISK_PCT:g}%)\n"
-    dist_line = f"Desde TU precio: SL a {d:.2f} · TP1 a {1.5 * d:.2f} · TP2 a {2 * d:.2f}\n"
+    word = "COMPRAR" if buy else "VENDER"
+    sign = "−" if buy else "+"
+    sign_tp = "+" if buy else "−"
+    head = "⚠️ EJEMPLO DE ENTRENAMIENTO (no es señal real)\n" if example else "PRÁCTICA EN DEMO. COPIA ESTO EN MT5:\n"
+    title = f"{'🟢' if buy else '🔴'} {word} {sym['name']} ({sym['mt5']})"
+    if not example:
+        title += f" · {s['score']}/100"
     msg = (
-        f"{'COMPRA (BUY)' if buy else 'VENTA (SELL)'} XAU/USD · M5\n"
-        f"{lot_line}"
-        f"Entrada: {s['entry']:.2f}\n"
-        f"SL: {s['sl']:.2f} ({d:.2f} USD)\n"
-        f"TP1: {s['tp1']:.2f} (+{1.5 * d:.2f}) 1.5R\n"
-        f"TP2: {s['tp2']:.2f} (+{2 * d:.2f}) 2R\n"
-        f"Válida hasta {valid:%H:%M} (hora España)\n"
-        f"Anular si el precio {'supera' if buy else 'baja de'} {cancel:.2f}\n"
-        f"Salida por tiempo: {tstop:%H:%M}\n"
-        f"Confianza: {s['score']}/100 ({conf}) · {s['setup']}\n"
-        f"{dist_line}"
+        f"{head}"
+        f"1) Símbolo: {sym['mt5']}\n"
+        f"2) Acción: {word}\n"
+        f"3) Volumen: {PRACTICE_LOT}\n"
+        f"4) Stop Loss: {f(s['sl'])}\n"
+        f"5) Take Profit: {f(s['tp1'])}\n"
+        f"Tienes hasta las {valid:%H:%M} (hora España) para abrirla.\n"
+        f"Si tu precio actual es otro: SL = tu precio {sign} {f(d)} · TP = tu precio {sign_tp} {f(1.5 * d)}\n"
+        f"No la abras si el precio {'supera' if buy else 'baja de'} {f(cancel)}.\n"
+        f"Si sigue abierta a las {tstop:%H:%M}, ciérrala a mano.\n"
+        f"Precio de referencia: {f(s['entry'])}"
     )
-    notify(title, msg, priority=4, tags=["green_circle" if buy else "red_circle"])
+    if not example:
+        msg += f"\nConfianza: {s['score']}/100 · {s['setup']}"
+    notify(title, msg, priority=3 if example else 4, tags=["green_circle" if buy else "red_circle"])
 
 
 # ============================ EJECUCIÓN ============================
-def hm(t):
-    return t[0] * 60 + t[1]
+def is_active(sym, now):
+    t = now.hour * 60 + now.minute
+    return any(now.weekday() in d and hm(s) <= t < hm(e) for d, s, e in sym["win"])
 
 
-def at(now, t):
-    return now.replace(hour=t[0], minute=t[1], second=0, microsecond=0)
+def current_window(now):
+    ws = [(at(now, s), at(now, e)) for d, s, e in CRYPTO_WIN
+          if now.weekday() in d and now < at(now, e)]
+    return min(ws) if ws else None
 
 
 def run():
     now = datetime.now(UTC)
-    if now.weekday() >= 5:
-        log("fin de semana: nada que hacer")
+    w = current_window(now)
+    if not w:
+        log("no quedan ventanas de escaneo hoy")
         return
-    sess = next(((at(now, s), at(now, e)) for s, e in SESSIONS if now < at(now, e)), None)
-    if not sess:
-        log("no quedan sesiones hoy")
-        return
-    start, end = sess
-    news = load_news()
-    if news is None:
-        notify("⚠️ Sin filtro de noticias", "No pude cargar el calendario. Evita operar cerca de datos USD de alto impacto.", click=False)
+    start, end = w
+    events = load_news()
+    if events is None:
+        notify("⚠️ Sin filtro de noticias", "No pude cargar el calendario. Evita operar cerca de datos importantes.")
     while datetime.now(UTC) < start:
         time.sleep(20)
-    log("sesión activa hasta", end.strftime("%H:%M"), "UTC")
+    log("ventana activa hasta", end.strftime("%H:%M"), "UTC")
 
-    sent, last_sent, errors = 0, None, 0
+    last, sent, errors = {}, 0, 0
     while True:
         now = datetime.now(UTC)
         nxt = now.replace(second=0, microsecond=0) + timedelta(minutes=5 - now.minute % 5)
         time.sleep(max(1, (nxt + timedelta(seconds=8) - now).total_seconds()))
-        now = datetime.now(UTC)
-        if now >= end:
+        if datetime.now(UTC) >= end:
             break
-        try:
-            title = news_block(news, now)
+        for sym in WATCH:
+            now = datetime.now(UTC)
+            if now >= end or sent >= MAX_SIGNALS_PER_JOB:
+                break
+            if not is_active(sym, now):
+                continue
+            title = news_block(events, now, sym["cur"])
             if title:
-                log("bloqueado por noticia:", title)
+                log(sym["td"], "bloqueado por noticia:", title)
                 continue
-            if sent >= MAX_SIGNALS_PER_SESSION:
+            if sym["td"] in last and (now - last[sym["td"]]).total_seconds() < COOLDOWN_MIN * 60:
                 continue
-            if last_sent and (now - last_sent).total_seconds() < COOLDOWN_MIN * 60:
-                continue
-            m5 = get("5min", 600, 5, 4)
-            if now - m5.index[-1] > timedelta(minutes=12):
-                log("datos desactualizados (mercado cerrado?)")
-                continue
-            m15 = get("15min", 300, 15, 14)
-            h1 = get("1h", 260, 60, 55)
-            sig, why = evaluate(m5, m15, h1, now)
-            log(why)
-            if sig:
-                send_signal(sig, m5.index[-1] + timedelta(minutes=5))
-                sent += 1
-                last_sent = now
-            errors = 0
-        except Exception as ex:
-            errors += 1
-            log("error:", ex)
-            if errors == 3:
-                notify("⚠️ Error del sistema", str(ex)[:200], click=False)
-    log("sesión terminada. Señales enviadas:", sent)
+            try:
+                m5 = fetch_m5(sym["td"])
+                if now - m5.index[-1] > timedelta(minutes=12):
+                    log(sym["td"], "datos antiguos (mercado cerrado?)")
+                    continue
+                sig, why = evaluate(m5, resample(m5, "15min", 15), resample(m5, "1h", 60), now)
+                log(sym["td"], why)
+                if sig:
+                    send_signal(sym, sig, now)
+                    sent += 1
+                    last[sym["td"]] = now
+                errors = 0
+            except Exception as ex:
+                errors += 1
+                log("error:", ex)
+                if errors == 3:
+                    notify("⚠️ Error del sistema", str(ex)[:200])
+            finally:
+                time.sleep(CALL_GAP)
+    log("ventana terminada. Señales enviadas:", sent)
+
+
+def demo():
+    """Envía alertas de EJEMPLO con precios reales, para ensayar el proceso ya."""
+    for td in ("BTC/USD", "XAU/USD"):
+        sym = next(x for x in WATCH if x["td"] == td)
+        m5 = fetch_m5(td)
+        a = atr(m5).iloc[-1]
+        entry = float(m5.close.iloc[-1])
+        d = 1.2 * a
+        s = dict(side=1, entry=entry, atr=a, dist=d, sl=entry - d, tp1=entry + 1.5 * d, tp2=entry + 2 * d)
+        send_signal(sym, s, datetime.now(UTC), example=True)
+        log("ejemplo enviado:", td)
+        time.sleep(CALL_GAP)
 
 
 def main():
@@ -327,13 +368,18 @@ def main():
     if not TD_KEY or not NTFY_TOPIC:
         sys.exit("Faltan TWELVEDATA_KEY y/o NTFY_TOPIC")
     if mode == "test":
-        price = get("5min", 50, 5, 0).close.iloc[-1]
-        notify("✅ Prueba XAU/USD", f"Conexión correcta. Último cierre M5: {price:.2f}")
+        price = fetch_m5("XAU/USD").close.iloc[-1]
+        notify("✅ Prueba del sistema", f"Conexión correcta. Último cierre M5 del oro: {price:.2f}")
         log("notificación de prueba enviada")
+    elif mode == "demo":
+        demo()
     elif mode == "once":
         now = datetime.now(UTC)
-        sig, why = evaluate(get("5min", 600, 5, 0), get("15min", 300, 15, 0), get("1h", 260, 60, 0), now)
-        log(why, sig)
+        for sym in WATCH:
+            m5 = fetch_m5(sym["td"])
+            sig, why = evaluate(m5, resample(m5, "15min", 15), resample(m5, "1h", 60), now)
+            log(sym["td"], why)
+            time.sleep(CALL_GAP)
     else:
         run()
 
