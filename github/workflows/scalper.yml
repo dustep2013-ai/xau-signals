@@ -1,0 +1,29 @@
+name: scalper
+on:
+  schedule:
+    - cron: "40 6 * * 1-5"
+    - cron: "10 12 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run, test o once"
+        default: "test"
+concurrency:
+  group: scalper
+  cancel-in-progress: false
+jobs:
+  signals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 285
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python signals.py ${{ github.event.inputs.mode || 'run' }}
+        env:
+          TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          CALC_URL: ${{ secrets.CALC_URL }}
