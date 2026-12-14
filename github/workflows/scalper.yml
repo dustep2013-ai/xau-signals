@@ -1,20 +1,29 @@
 name: scalper
 on:
   schedule:
-    - cron: "40 6 * * 1-5"   # arranca antes de Londres (07:00 UTC)
-    - cron: "10 12 * * 1-5"  # arranca antes de Nueva York (12:30 UTC)
+    # Varios intentos por ventana: si GitHub se salta uno, entra el siguiente
+    - cron: "40 6 * * 1-5"
+    - cron: "10 7 * * 1-5"
+    - cron: "40 7 * * 1-5"
+    - cron: "10 8 * * 1-5"
+    - cron: "10 12 * * 1-5"
+    - cron: "40 12 * * 1-5"
+    - cron: "10 13 * * 1-5"
+    - cron: "40 13 * * 1-5"
   workflow_dispatch:
     inputs:
       mode:
-        description: "run, test o once"
-        default: "test"
+        description: "Modo"
+        type: choice
+        options: [demo, test, once, run]
+        default: demo
 concurrency:
   group: scalper
   cancel-in-progress: false
 jobs:
   signals:
     runs-on: ubuntu-latest
-    timeout-minutes: 285
+    timeout-minutes: 358
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,7 +35,3 @@ jobs:
         env:
           TWELVEDATA_KEY: ${{ secrets.TWELVEDATA_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          CALC_URL: ${{ secrets.CALC_URL }}
-          CAPITAL: ${{ secrets.CAPITAL }}
-          RISK_PCT: ${{ secrets.RISK_PCT }}
-          FX_USD: ${{ secrets.FX_USD }}
